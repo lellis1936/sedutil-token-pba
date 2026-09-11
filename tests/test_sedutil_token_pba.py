@@ -64,7 +64,7 @@ STOCK_S99 = b"#!/bin/sh\nclear\n/sbin/linuxpba 2>/tmp/pbaerror.log\n"
 
 
 def build_rootfs_xz(include_linuxpba: bool = True, include_s99: bool = True,
-                    s99_body: bytes = STOCK_S99) -> bytes:
+                    s99_body: bytes = STOCK_S99, more_entries: tuple = ()) -> bytes:
     entries: list[stp.CpioEntry] = []
 
     def add(name: str, data: bytes, mode: int) -> None:
@@ -81,12 +81,14 @@ def build_rootfs_xz(include_linuxpba: bool = True, include_s99: bool = True,
     add("etc/init.d", b"", stat.S_IFDIR | 0o755)
     if include_s99:
         add("etc/init.d/S99PBA.sh", s99_body, stat.S_IFREG | 0o755)
+    for name, data, mode in more_entries:
+        add(name, data, mode)
     add("TRAILER!!!", b"", 0)
     cpio = stp.CpioNewc(entries).to_bytes()
     return lzma.compress(cpio, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
 
 
-def build_synthetic_pba(rootfs_xz: bytes) -> bytes:
+def build_synthetic_pba(rootfs_xz: bytes, kernel: bytes = b"") -> bytes:
     # FAT16 requires >= 4085 clusters; 4200 one-sector clusters keeps the
     # image around 2 MiB while leaving plenty of free space for growth.
     spc, rsv, nfats, root_entries, spf, data_clusters = 1, 1, 1, 64, 17, 4200
@@ -150,9 +152,20 @@ def build_synthetic_pba(rootfs_xz: bytes) -> bytes:
     for i, c in enumerate(chain):
         set_fat(c, chain[i + 1] if i + 1 < len(chain) else 0xFFFF)
     boot_dir = lfn_entries("rootfs.cpio.xz") + dir_entry(b"ROOTFS~1", b"XZ ", 0x20, 4, len(rootfs_xz))
-    img[clus_off(3):clus_off(3) + len(boot_dir)] = boot_dir
     padded = rootfs_xz + b"\x00" * (file_clusters * spc * SECTOR - len(rootfs_xz))
     img[clus_off(4):clus_off(4) + len(padded)] = padded
+    if kernel:
+        # A kernel image, for --slim-rootfs to read its build config from.
+        # A plain 8.3 name is enough: path lookups are case-insensitive.
+        kstart = 4 + file_clusters
+        kclusters = max(1, -(-len(kernel) // (spc * SECTOR)))
+        kchain = list(range(kstart, kstart + kclusters))
+        for i, c in enumerate(kchain):
+            set_fat(c, kchain[i + 1] if i + 1 < len(kchain) else 0xFFFF)
+        boot_dir += dir_entry(b"BZIMAGE ", b"   ", 0x20, kstart, len(kernel))
+        kpadded = kernel + b"\x00" * (kclusters * spc * SECTOR - len(kernel))
+        img[clus_off(kstart):clus_off(kstart) + len(kpadded)] = kpadded
+    img[clus_off(3):clus_off(3) + len(boot_dir)] = boot_dir
     return bytes(img)
 
 
@@ -305,6 +318,28 @@ class TransformTests(unittest.TestCase):
 
         # gz output decompresses to the raw output
         self.assertEqual(gzip.decompress(gz_out.read_bytes()), raw_out.read_bytes())
+
+    def test_free_space_is_zeroed(self):
+        # Plant junk in free clusters of the input, as if an earlier build had
+        # left its old rootfs there. Use the last free clusters so the growing
+        # rootfs doesn't allocate over them and they are still free afterward.
+        raw = bytearray(self.input_img.read_bytes())
+        fs = stp.Fat16Image(raw, stp.parse_gpt(bytes(raw)).first_lba * SECTOR)
+        free = [c for c in range(2, fs.num_clusters + 2) if fs.get_next(c) == 0]
+        planted = free[-50:]
+        for c in planted:
+            raw[fs.clus_off(c):fs.clus_off(c) + fs.cluster_size] = bytes([0xA5]) * fs.cluster_size
+        dirty = self.dir / "dirty.img"
+        dirty.write_bytes(bytes(raw))
+
+        raw_out, _, _, report = self.transform(dirty)
+        self.assertEqual(report["esp_free_bytes_zeroed"], len(planted) * fs.cluster_size)
+        out = bytearray(raw_out.read_bytes())
+        ofs = stp.Fat16Image(out, stp.parse_gpt(bytes(out)).first_lba * SECTOR)
+        zero = bytes(ofs.cluster_size)
+        for c in range(2, ofs.num_clusters + 2):
+            if ofs.get_next(c) == 0:
+                self.assertEqual(bytes(out[ofs.clus_off(c):ofs.clus_off(c) + ofs.cluster_size]), zero, c)
 
     def test_gzip_input(self):
         gz_in = self.dir / "base.img.gz"

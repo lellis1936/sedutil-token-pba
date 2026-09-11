@@ -23,13 +23,15 @@ The implementation is a limited FAT16 file replacer for the expected sedutil PBA
 - The declared volume must fit within the image, and the FAT must be large enough to map every cluster, so a malformed BPB cannot steer reads or writes out of bounds. (The volume may legitimately overhang the GPT partition by a few unused sectors — real PBA images do — so that is not treated as an error.)
 - The first GPT partition must be an EFI System Partition (type GUID `c12a7328-...`); intermediate path components must actually be directories.
 
-It can read directories with long filename entries and replace `\EFI\BOOT\rootfs.cpio.xz`, extending the file into free clusters if needed. When updating the directory entry's size it follows the directory's cluster chain rather than assuming the clusters are physically contiguous, so it stays correct for a fragmented subdirectory.
+It can read directories with long filename entries and replace `\EFI\BOOT\rootfs.cpio.xz`, extending the file into free clusters if needed. When updating the directory entry's size it follows the directory's cluster chain rather than assuming the clusters are physically contiguous, so it stays correct for a fragmented subdirectory. After the replacement it zeroes every cluster the FAT marks free, so clusters released by a smaller rootfs don't keep their old bytes (from a stock base that is only stock data, but when re-personalizing an already-personalized image it would include the previous build's share).
 
 The `S99PBA.sh` boot script is *replaced*, not augmented, so the input must already contain `/etc/init.d/S99PBA.sh` (every bootable buildroot PBA has, identically, since 2017; rescue images strip it and are not valid targets). The original script's hash and size are recorded in the verify report, and a warning is printed if it does not reference `linuxpba` (a sign of a customized boot script being overwritten).
 
 ## Rootfs behavior
 
-The tool uses Python `lzma` to decompress/compress `rootfs.cpio.xz` and a built-in cpio `newc` reader/writer.
+The tool reads `rootfs.cpio.xz` as xz or gzip, detected by content, and writes it with Python `lzma` (xz, the default) or `gzip` (with `--slim-rootfs`), using a built-in cpio `newc` reader/writer. The file keeps its name either way because the bootloader config refers to it; the kernel detects the compression itself.
+
+With `--slim-rootfs` it also removes kernel modules for hardware no PBA software uses — webcams/TV/video capture, WiFi, Bluetooth, sound, sensors, and graphics when the kernel's embedded build config (`CONFIG_IKCONFIG`) shows a built-in firmware console — keeping anything a remaining module needs according to the image's own `modules.dep` and `modules.softdep`, and keeping any category whose software is present in the image. When it cannot confirm something it trims less rather than refusing: without `modules.dep` it keeps every module, and without a readable kernel config it keeps the graphics drivers. It writes the full list of removed modules, by category, to `<image>.slim-removed.txt`.
 
 It injects:
 

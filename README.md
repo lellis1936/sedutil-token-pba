@@ -104,6 +104,8 @@ This injects the included boot script (`pba\S99PBA.sh`) automatically; there's n
 
 Optionally add `--usb X:\` (your token stick's drive letter) to write `UNLOCK.BIN` directly to the stick as `X:\SEDUTIL\UNLOCK.BIN` instead of into `--out`. This is recommended: the two shares then never coexist in the output folder, and step 3 below is already done. **The stick must be formatted FAT or FAT32, not NTFS or exFAT** — the tool checks this and refuses otherwise, since an NTFS/exFAT stick looks completely normal from Windows but the PBA's Linux environment can't mount it at boot.
 
+Optionally add `--slim-rootfs` (also accepted by `personalize`) to make the PBA boot faster. It removes kernel modules for hardware no PBA software uses — webcams/TV/video capture, WiFi, Bluetooth, sound, sensors, and graphics when the kernel draws its console with a built-in firmware framebuffer — keeping anything a remaining module depends on, and compresses the PBA's root filesystem with gzip instead of xz. Every storage, USB, input, filesystem, crypto and network driver is kept, and a category is kept whenever the image contains software that would use it. On the ChubbyAnt `UEFI64--1.15-5ad84d8` image it removes 785 of 1,739 modules and cut the kernel's startup from about 2.35 s to 1.39 s on real hardware. It also writes `sedutil-token-personalized.img.slim-removed.txt`, listing every removed module by category and explaining anything kept. As with any change to the PBA, boot-test the result before relying on it.
+
 Outputs:
 
 ```text
@@ -200,6 +202,8 @@ Inside the PBA rootfs it injects/replaces:
 
 It preserves the original GPT disk GUID and EFI partition GUID because it modifies a copy of the existing image and replaces only `\EFI\BOOT\rootfs.cpio.xz` inside the existing FAT ESP. Preserved GUIDs matter when a UEFI NVRAM boot entry points at the PBA partition.
 
+After writing the new rootfs it zeroes every free cluster in the ESP. A smaller rootfs releases clusters that would otherwise keep their old bytes; zeroing them means nothing from the base image's previous rootfs — or from an earlier personalized build, if you personalize an already-personalized image — is left behind in unused space.
+
 ## Implementation notes
 
 This tool does not create a brand-new FAT image from scratch. It uses the existing PBA image as a template and does a narrow, fail-closed replacement of `\EFI\BOOT\rootfs.cpio.xz` inside the FAT16 EFI partition. That is intentional because it preserves the working layout and GUIDs. See [docs/IMPLEMENTATION-NOTES.md](docs/IMPLEMENTATION-NOTES.md) for details.
@@ -208,7 +212,7 @@ Limitations:
 
 - Supports compatible sedutil UEFI PBA images (tested with Drive Trust Alliance and ChubbyAnt fork PBAs).
 - Expects a GPT image with the first partition as a FAT16 EFI System Partition (FAT12-sized volumes are rejected).
-- Expects `\EFI\BOOT\rootfs.cpio.xz` and `/sbin/linuxpba`.
+- Expects `\EFI\BOOT\rootfs.cpio.xz` and `/sbin/linuxpba`. The file may hold xz or gzip data: `--slim-rootfs` writes gzip under the same name, and both the kernel and this tool detect the format by content.
 - v1 share format supports printable ASCII passwords from 1 to 256 bytes.
 
 ## Security model

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+import bz2
 import ctypes
 import dataclasses
 import getpass
@@ -31,6 +32,7 @@ import struct
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -38,7 +40,7 @@ PY_MIN = (3, 12)
 
 # Keep in lockstep with the git release tag (vX.Y.Z) -- bump this in the same
 # commit that gets tagged for release.
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 TOOL_NAME = "sedutil-token-pba"
 
 SHARE_LEN = 512
@@ -49,9 +51,39 @@ MAX_PASSWORD = 256
 FILE_MAGIC = b"SEDSHR1\0"
 RECORD_MAGIC = b"SEDPWD1\0"
 GZIP_MAGIC = b"\x1f\x8b"
+XZ_MAGIC = bytes.fromhex("fd377a585a00")
 SECTOR = 512
 EFI_PARTITION_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 ROOTFS_PATH = "/EFI/boot/rootfs.cpio.xz"
+# --slim-rootfs is a denylist. It removes kernel modules only for hardware a
+# sedutil PBA has no software to use, and keeps everything else: every
+# storage controller, USB, input, filesystem, crypto and network driver. The
+# trimmed image can then differ from the stock one only in hardware the PBA
+# could never use, whatever else the base image does -- even an image that
+# auto-loads every driver it finds keeps its disk controller and keyboard.
+# A category is dropped only while the image contains none of the programs
+# that would use that hardware, and anything a kept module depends on is kept
+# even inside these directories (see slim_kernel_modules).
+SLIM_ROOTFS_DROP_CATEGORIES = (
+    # (label, module directories under lib/modules/<version>/, programs that use it)
+    ("webcams/TV/video capture", ("kernel/drivers/media/",), ("v4l2-ctl", "ffmpeg", "mplayer", "mpv")),
+    ("WiFi", ("kernel/drivers/net/wireless/", "kernel/net/mac80211/", "kernel/net/wireless/"),
+     ("wpa_supplicant", "iw", "iwconfig", "hostapd")),
+    ("Bluetooth", ("kernel/drivers/bluetooth/", "kernel/net/bluetooth/"),
+     ("bluetoothd", "bluetoothctl", "hciconfig", "hcitool")),
+    ("sound", ("kernel/sound/",), ("aplay", "alsactl", "amixer", "speaker-test", "pulseaudio")),
+    ("sensors", ("kernel/drivers/hwmon/",), ("sensors", "fancontrol")),
+)
+# Graphics drivers are dropped only when the kernel draws its console with a
+# built-in firmware framebuffer -- how the PBA's screen works under UEFI --
+# and the image has no display server; otherwise the screen might need them.
+SLIM_ROOTFS_GRAPHICS_DIRS = ("kernel/drivers/gpu/",)
+SLIM_ROOTFS_CONSOLE_BUILTINS = ("FB_EFI", "FRAMEBUFFER_CONSOLE")
+SLIM_ROOTFS_DISPLAY_SERVERS = ("Xorg", "Xfbdev", "weston")
+PROGRAM_DIRS = ("bin/", "sbin/", "usr/bin/", "usr/sbin/", "usr/local/bin/", "usr/local/sbin/")
+KERNEL_PATH = "/EFI/boot/bzImage"
+KERNEL_PAYLOAD_LIMIT = 256 * 1024 * 1024
+KERNEL_MODULE_SUFFIXES = (".ko", ".ko.xz", ".ko.gz", ".ko.zst")
 
 
 class ToolError(RuntimeError):
@@ -429,6 +461,28 @@ class Fat16Image:
             fail("Directory entry offset lies outside its directory cluster chain.")
         return self.clus_off(dchain[chain_index]) + within
 
+    def zero_free_clusters(self) -> int:
+        """Overwrite every cluster the FAT marks free with zeros, and return
+        how many bytes of them still held data.
+
+        replace_file releases clusters when a smaller file replaces a larger
+        one, but only unlinks them: their old bytes stay put. From a stock
+        base image that is just stock rootfs data, but re-personalizing an
+        already-personalized image would leave the previous build's rootfs
+        -- its share included -- sitting in the free space.
+        Zeroing all free space, not just what this build released, also
+        clears anything an earlier build left behind, and lets .img.gz
+        compress the empty space away."""
+        zero = bytes(self.cluster_size)
+        held = 0
+        for c in range(2, self.num_clusters + 2):
+            if self.get_next(c) == 0:
+                off = self.clus_off(c)
+                if self.image[off:off + self.cluster_size] != zero:
+                    self.image[off:off + self.cluster_size] = zero
+                    held += self.cluster_size
+        return held
+
     def replace_file(self, path: str, data: bytes) -> None:
         e = self.find_path(path)
         chain = self.chain(int(e["cluster"]))
@@ -628,12 +682,295 @@ def output_paths(output: Path) -> tuple[Path, Path]:
     return raw, gz
 
 
-def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: Path, script_path: Path, output: Path, force: bool = False) -> tuple[Path, Path, Path, dict[str, object]]:
+def decompress_rootfs(blob: bytes) -> tuple[bytes, str]:
+    """Return (cpio bytes, "xz" or "gzip") for a rootfs.cpio.xz file.
+
+    The PBA kernel identifies initramfs compression by content, not by file
+    name, so rootfs.cpio.xz legitimately holds gzip data in images built with
+    --slim-rootfs. Everything that reads the rootfs goes through here so such
+    an image can still be verified and personalized again."""
+    if blob.startswith(XZ_MAGIC):
+        try:
+            return lzma.decompress(blob), "xz"
+        except lzma.LZMAError as ex:
+            fail(f"Could not decompress rootfs.cpio.xz (xz): {ex}")
+    if blob.startswith(GZIP_MAGIC):
+        try:
+            return gzip.decompress(blob), "gzip"
+        except (OSError, EOFError, zlib.error) as ex:
+            fail(f"Could not decompress rootfs.cpio.xz (gzip): {ex}")
+    fail("rootfs.cpio.xz holds neither xz nor gzip data; this does not look like a sedutil PBA rootfs.")
+
+
+def _is_kernel_module(name: str) -> bool:
+    return name.endswith(KERNEL_MODULE_SUFFIXES)
+
+
+def _kernel_module_name(path: str) -> str:
+    """modprobe-style module name: basename without its suffix, with '-' and
+    '_' treated as the same character, as the kernel and modprobe do."""
+    base = path.rsplit("/", 1)[-1]
+    for suffix in KERNEL_MODULE_SUFFIXES:
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    return base.replace("-", "_")
+
+
+def slim_kernel_modules(archive: CpioNewc, drop_dirs: tuple[str, ...]) -> tuple[dict[str, object], list[tuple[str, str, int]], dict[str, str]]:
+    """Remove the kernel modules under drop_dirs, except any that a remaining
+    module needs according to the image's own modules.dep or modules.softdep.
+    Returns (summary counts, every removed module as (version dir, path,
+    size), {kept-back module: the remaining module that needs it}).
+
+    Following the dependency files matters because the denylisted categories
+    hold libraries other drivers use: on the pinned base image, four
+    video-capture helpers (videobuf2) stay because modules outside
+    drivers/media depend on them. The index files (modules.dep,
+    modules.alias, ...) are left byte-identical to the base image; a request
+    for a removed module fails exactly as one for a module the image never
+    shipped would.
+
+    Without a modules.dep there is no way to know what depends on what, so
+    nothing is removed (reported as kernel_modules_dep_found = False).
+    """
+    dep_entries = [
+        e for e in archive.entries
+        if stat.S_ISREG(e.mode) and len(e.name.split("/")) == 4
+        and e.name.startswith("lib/modules/") and e.name.endswith("/modules.dep")
+    ]
+    if not dep_entries:
+        total = sum(1 for e in archive.entries if stat.S_ISREG(e.mode)
+                    and e.name.startswith("lib/modules/") and _is_kernel_module(e.name))
+        return ({"kernel_modules_dep_found": False, "kernel_modules_before": total,
+                 "kernel_modules_kept": total, "kernel_modules_removed": 0,
+                 "kernel_module_bytes_removed": 0}, [], {})
+    remove: set[str] = set()
+    removed_list: list[tuple[str, str, int]] = []
+    kept_back: dict[str, str] = {}
+    before = kept = removed_bytes = 0
+    for dep_entry in dep_entries:
+        base = dep_entry.name.rsplit("/", 1)[0] + "/"
+        abs_base = "/" + base
+
+        def rel(path: str) -> str:
+            path = path.strip()
+            if path.startswith(abs_base):
+                return path[len(abs_base):]
+            if path.startswith(base):
+                return path[len(base):]
+            return path
+
+        present = {
+            e.name[len(base):]: e for e in archive.entries
+            if stat.S_ISREG(e.mode) and e.name.startswith(base) and _is_kernel_module(e.name)
+        }
+        deps: dict[str, list[str]] = {}
+        for line in dep_entry.data.decode("utf-8", "replace").splitlines():
+            if ":" in line:
+                mod, _, rest = line.partition(":")
+                deps[rel(mod)] = [rel(d) for d in rest.split()]
+        by_name = {_kernel_module_name(p): p for p in present}
+        softdeps: dict[str, list[str]] = {}
+        softdep_entry = archive.find(base + "modules.softdep")
+        if softdep_entry is not None:
+            for line in softdep_entry.data.decode("utf-8", "replace").splitlines():
+                words = line.split()
+                if len(words) >= 2 and words[0] == "softdep":
+                    # "softdep NAME pre: A B post: C" -- names, not paths. A
+                    # name with no .ko file is built into the kernel.
+                    targets = [by_name[_kernel_module_name(w)] for w in words[2:]
+                               if not w.endswith(":") and _kernel_module_name(w) in by_name]
+                    softdeps.setdefault(_kernel_module_name(words[1]), []).extend(targets)
+        keep = {p for p in present if not p.startswith(drop_dirs)}
+        todo = sorted(keep)
+        while todo:
+            mod = todo.pop()
+            for need in deps.get(mod, []) + softdeps.get(_kernel_module_name(mod), []):
+                if need not in keep:
+                    keep.add(need)
+                    todo.append(need)
+                    if need.startswith(drop_dirs):
+                        kept_back[need] = mod
+        for p, e in present.items():
+            before += 1
+            if p in keep:
+                kept += 1
+            else:
+                remove.add(e.name)
+                removed_list.append((base, p, len(e.data)))
+                removed_bytes += len(e.data)
+    archive.entries = [e for e in archive.entries if e.name not in remove]
+    return ({
+        "kernel_modules_dep_found": True,
+        "kernel_modules_before": before,
+        "kernel_modules_kept": kept,
+        "kernel_modules_removed": len(remove),
+        "kernel_module_bytes_removed": removed_bytes,
+    }, removed_list, kept_back)
+
+
+def extract_kernel_config(kernel: bytes) -> Optional[str]:
+    """The kernel's own .config text, if it was built with CONFIG_IKCONFIG.
+
+    vmlinux carries the config gzip-compressed right after an IKCFG_ST
+    marker, and bzImage carries vmlinux compressed. Try each compression the
+    standard library reads, at every offset its signature appears, and return
+    the first config found. Reading the build config is deliberate:
+    string-scanning a kernel image for feature names has already given a
+    wrong answer on this project once."""
+    def embedded_config(blob) -> Optional[str]:
+        data = bytes(blob)
+        k = data.find(b"IKCFG_ST")
+        if k < 0:
+            return None
+        try:
+            return zlib.decompressobj(31).decompress(data[k + 8:]).decode("utf-8", "replace")
+        except zlib.error:
+            return None
+
+    found = embedded_config(kernel)
+    if found is not None:
+        return found
+    view = memoryview(kernel)
+    decoders = (
+        (bytes.fromhex("1f8b08"), lambda: zlib.decompressobj(31)),
+        (XZ_MAGIC, lambda: lzma.LZMADecompressor(format=lzma.FORMAT_XZ)),
+        (b"BZh", lambda: bz2.BZ2Decompressor()),
+    )
+    for magic, decoder in decoders:
+        pos = kernel.find(magic)
+        while pos >= 0:
+            try:
+                payload = decoder().decompress(view[pos:], KERNEL_PAYLOAD_LIMIT)
+            except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error):
+                payload = b""
+            found = embedded_config(payload)
+            if found is not None:
+                return found
+            pos = kernel.find(magic, pos + 1)
+    return None
+
+
+def _parse_kernel_config(text: str) -> dict[str, str]:
+    """{"FB_EFI": "y", "FAT_DEFAULT_IOCHARSET": "iso8859-1", ...}; options
+    that are "not set" are simply absent."""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("CONFIG_") and "=" in line:
+            key, _, value = line.partition("=")
+            values[key[len("CONFIG_"):]] = value.strip().strip('"')
+    return values
+
+
+def _graphics_keep_reason(fs: "Fat16Image", programs: set[str]) -> Optional[str]:
+    """Why graphics drivers must stay, or None if they can go. They can go
+    only when the image has no display server and the kernel draws its
+    console with a built-in firmware framebuffer, which is how the PBA's
+    screen works under UEFI. Anything unconfirmed keeps them."""
+    servers = sorted(programs & set(SLIM_ROOTFS_DISPLAY_SERVERS))
+    if servers:
+        return f"the image has {', '.join(servers)}"
+    try:
+        kernel = fs.read_file(KERNEL_PATH)
+    except ToolError:
+        return f"there is no kernel at {KERNEL_PATH} to confirm the screen doesn't need them"
+    text = extract_kernel_config(kernel)
+    if text is None:
+        return ("the kernel has no readable embedded build config (CONFIG_IKCONFIG) to confirm "
+                "the screen doesn't need them")
+    cfg = _parse_kernel_config(text)
+    missing = [f"CONFIG_{o}" for o in SLIM_ROOTFS_CONSOLE_BUILTINS if cfg.get(o) != "y"]
+    if missing:
+        return f"the kernel does not build in {' and '.join(missing)}, so its screen may depend on them"
+    return None
+
+
+def plan_slim_rootfs(archive: CpioNewc, fs: "Fat16Image") -> tuple[dict[str, str], list[str], list[str]]:
+    """Decide which module directories --slim-rootfs drops. Returns
+    ({directory to drop: its category label}, labels of dropped categories,
+    notes explaining each category kept instead). A category is kept whenever
+    the image contains a program that would use that hardware, so the
+    premise "no PBA software uses it" is checked per image, not assumed."""
+    programs = {e.name.rsplit("/", 1)[-1] for e in archive.entries
+                if e.name.startswith(PROGRAM_DIRS) and (stat.S_ISREG(e.mode) or stat.S_ISLNK(e.mode))}
+    drop: dict[str, str] = {}
+    dropped: list[str] = []
+    kept: list[str] = []
+    for label, dirs, users in SLIM_ROOTFS_DROP_CATEGORIES:
+        found = sorted(programs & set(users))
+        if found:
+            kept.append(f"{label} drivers: the image has {', '.join(found)}")
+        else:
+            drop.update((d, label) for d in dirs)
+            dropped.append(label)
+    reason = _graphics_keep_reason(fs, programs)
+    if reason is not None:
+        kept.append(f"graphics drivers: {reason}")
+    else:
+        drop.update((d, "graphics") for d in SLIM_ROOTFS_GRAPHICS_DIRS)
+        dropped.append("graphics")
+    return drop, dropped, kept
+
+
+def write_slim_removed_list(path: Path, source_image_name: str, summary: dict[str, object],
+                            drop: dict[str, str], kept_notes: list[str],
+                            removed: list[tuple[str, str, int]], kept_back: dict[str, str]) -> None:
+    """The human-readable account of a --slim-rootfs build: a summary by
+    category, what stayed and why, then every removed module. Module names
+    only -- nothing sensitive."""
+    def category(rel: str) -> str:
+        for d, label in drop.items():
+            if rel.startswith(d):
+                return label
+        return "other"
+
+    by_cat: dict[str, list[tuple[str, int]]] = {}
+    for base, rel, size in sorted(removed):
+        by_cat.setdefault(category(rel), []).append((base + rel, size))
+    order = list(dict.fromkeys(list(drop.values()) + sorted(by_cat)))
+    lines = [
+        f"{TOOL_NAME} v{__version__} --slim-rootfs: kernel modules removed from {source_image_name}",
+        "",
+        f"{summary['kernel_modules_before']} kernel modules in the base image: "
+        f"{summary['kernel_modules_kept']} kept, {summary['kernel_modules_removed']} removed "
+        f"({int(summary['kernel_module_bytes_removed']) / 1e6:.1f} MB).",
+        "Only drivers for hardware no PBA software uses are removed. Every storage, USB, input,",
+        "filesystem, crypto and network driver is kept.",
+        "",
+        "Removed, by category:",
+    ]
+    for label in order:
+        items = by_cat.get(label, [])
+        if items:
+            lines.append(f"  {label:<28} {len(items):5d} modules  {sum(s for _, s in items) / 1e6:7.2f} MB")
+    lines += ["", "Kept even though in a removed category (a remaining module needs them):"]
+    lines += [f"  {m}  (needed by {by})" for m, by in sorted(kept_back.items())] or ["  (none)"]
+    lines += ["", "Categories not removed:"]
+    lines += [f"  {note}" for note in kept_notes] or ["  (none)"]
+    lines += ["", "Every removed module:"]
+    for label in order:
+        items = by_cat.get(label, [])
+        if items:
+            lines.append(f"  [{label}]")
+            lines += [f"    {name}  ({size:,} bytes)" for name, size in items]
+    make_parent(path)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: Path, script_path: Path, output: Path, force: bool = False, slim_rootfs: bool = False) -> tuple[Path, Path, Path, dict[str, object]]:
+    """slim_rootfs (--slim-rootfs) removes kernel modules for hardware no PBA
+    software uses and writes the rootfs as gzip; see plan_slim_rootfs and
+    slim_kernel_modules."""
     raw_out, gz_out = output_paths(output)
     report_path = raw_out.with_suffix(raw_out.suffix + ".verify.txt")
-    for p in (raw_out, gz_out, report_path):
+    slim_list_path = raw_out.with_suffix(raw_out.suffix + ".slim-removed.txt")
+    for p in (raw_out, gz_out, report_path) + ((slim_list_path,) if slim_rootfs else ()):
         if p.exists() and not force:
             fail(f"Refusing to overwrite existing file: {p} (use --force)")
+    if not slim_rootfs and force and slim_list_path.exists():
+        # A list left by an earlier --slim-rootfs build would misdescribe this image.
+        slim_list_path.unlink()
     for p in (input_path, machine_share_path, sedtoken_path, script_path):
         if not p.exists():
             fail(f"Required input not found: {p}")
@@ -651,11 +988,8 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
     image = bytearray(input_raw)
     part_off = before_gpt.first_lba * SECTOR
     fs = Fat16Image(image, part_off)
-    rootfs_xz = fs.read_file(ROOTFS_PATH)
-    try:
-        rootfs_cpio = lzma.decompress(rootfs_xz)
-    except lzma.LZMAError as ex:
-        fail(f"Could not decompress rootfs.cpio.xz: {ex}")
+    rootfs_old = fs.read_file(ROOTFS_PATH)
+    rootfs_cpio, rootfs_format_in = decompress_rootfs(rootfs_old)
     archive = CpioNewc.read(rootfs_cpio)
     if not archive.has("sbin/linuxpba"):
         fail("Input PBA rootfs does not contain /sbin/linuxpba; refusing to transform.")
@@ -674,6 +1008,27 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
               "replacing a customized boot script. Its hash is recorded in the verify report.",
               file=sys.stderr)
 
+    # Before any upserts below, so nothing this build embeds (sedtoken, the
+    # share) can ever be removed by it.
+    slim_report: dict[str, object] = {}
+    slim_details = None
+    if slim_rootfs:
+        drop, dropped, kept_notes = plan_slim_rootfs(archive, fs)
+        slim_report, removed_modules, kept_back = slim_kernel_modules(archive, tuple(drop))
+        slim_details = (drop, kept_notes, removed_modules, kept_back)
+        slim_report["slim_dropped_categories"] = ", ".join(dropped) or "none"
+        slim_report["slim_kept_categories"] = "; ".join(kept_notes) or "none"
+        for note in kept_notes:
+            print(f"--slim-rootfs: keeping {note}.", flush=True)
+        if not slim_report["kernel_modules_dep_found"]:
+            print("--slim-rootfs: the base image has no modules.dep, so no kernel modules were removed "
+                  "(only the gzip recompression applies).", flush=True)
+        else:
+            print(f"--slim-rootfs: removed {slim_report['kernel_modules_removed']} of "
+                  f"{slim_report['kernel_modules_before']} kernel modules "
+                  f"({slim_report['kernel_module_bytes_removed'] / 1e6:.1f} MB): drivers for "
+                  f"{slim_report['slim_dropped_categories']}, which no PBA software uses.", flush=True)
+
     source_image_name = input_path.name
     archive.ensure_dir("etc/sedutil")
     archive.upsert_file("sbin/sedtoken", sedtoken, stat.S_IFREG | 0o755)
@@ -691,9 +1046,23 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
     # dictionary needs ~90 MB of encoder memory rather than ~700 MB. Going lower
     # is a false economy -- preset 0 is fast but inflates the rootfs ~18% over
     # what the base image shipped, which eats ESP headroom on fuller sources.
-    print("Compressing the new root filesystem; this may take a minute...", flush=True)
-    new_xz = lzma.compress(new_cpio, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32, preset=6)
-    fs.replace_file(ROOTFS_PATH, new_xz)
+    if not slim_rootfs:
+        print("Compressing the new root filesystem; this may take a minute...", flush=True)
+        new_rootfs = lzma.compress(new_cpio, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32, preset=6)
+        rootfs_format_out = "xz"
+    else:
+        # --slim-rootfs: the kernel inflates gzip several times faster than it
+        # decodes xz, and unpacking the rootfs sits directly on the boot path
+        # before the boot script can start. Measured on the pinned base image, the
+        # slimmed cpio is ~7.5 MB as gzip -- about half the stock ~14 MB xz --
+        # so the switch costs neither ESP space nor boot-time read. The file
+        # keeps its rootfs.cpio.xz name because syslinux.cfg refers to it; the
+        # kernel detects the format from the content (boot-tested).
+        print("Compressing the new root filesystem (gzip, --slim-rootfs)...", flush=True)
+        new_rootfs = gzip.compress(new_cpio, compresslevel=9, mtime=0)
+        rootfs_format_out = "gzip"
+    fs.replace_file(ROOTFS_PATH, new_rootfs)
+    esp_free_bytes_zeroed = fs.zero_free_clusters()
     output_raw = bytes(image)
     after_gpt = parse_gpt(output_raw)
 
@@ -714,8 +1083,14 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
         "output_disk_guid": after_gpt.disk_guid,
         "input_partition_guid": before_gpt.first_part_unique_guid,
         "output_partition_guid": after_gpt.first_part_unique_guid,
-        "rootfs_xz_old_size": len(rootfs_xz),
-        "rootfs_xz_new_size": len(new_xz),
+        # Sizes of the rootfs.cpio.xz file whatever it is compressed with; the
+        # key names are kept so existing report readers keep working.
+        "rootfs_xz_old_size": len(rootfs_old),
+        "rootfs_xz_new_size": len(new_rootfs),
+        "rootfs_compression_in": rootfs_format_in,
+        "rootfs_compression_out": rootfs_format_out,
+        "slim_rootfs": slim_rootfs,
+        "esp_free_bytes_zeroed": esp_free_bytes_zeroed,
         "orig_s99_sha256": sha256_bytes(orig_s99_data),
         "orig_s99_size": len(orig_s99_data),
         "raw_sha256": sha256_file(raw_out),
@@ -726,6 +1101,11 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
         "guid_preserved": before_gpt.disk_guid == after_gpt.disk_guid and before_gpt.first_part_unique_guid == after_gpt.first_part_unique_guid,
         "no_temp_password_path_in_script": b"sedutil-password.in" not in script,
     }
+    report.update(slim_report)
+    if slim_details is not None:
+        write_slim_removed_list(slim_list_path, source_image_name, slim_report, *slim_details)
+        report["slim_removed_list"] = str(slim_list_path)
+        print(f"Wrote {slim_list_path}", flush=True)
     write_report(report_path, report)
     return raw_out, gz_out, report_path, report
 
@@ -734,11 +1114,8 @@ def inspect_image(image_path: Path, machine_share_path: Optional[Path] = None) -
     raw, was_gzip = read_input_image(image_path)
     gpt = parse_gpt(raw)
     fs = Fat16Image(bytearray(raw), gpt.first_lba * SECTOR)
-    rootfs_xz = fs.read_file(ROOTFS_PATH)
-    try:
-        rootfs_cpio = lzma.decompress(rootfs_xz)
-    except lzma.LZMAError as ex:
-        fail(f"Could not decompress rootfs.cpio.xz: {ex}")
+    rootfs_blob = fs.read_file(ROOTFS_PATH)
+    rootfs_cpio, rootfs_format = decompress_rootfs(rootfs_blob)
     archive = CpioNewc.read(rootfs_cpio)
     result: dict[str, object] = {
         "image": str(image_path),
@@ -751,7 +1128,10 @@ def inspect_image(image_path: Path, machine_share_path: Optional[Path] = None) -
         "partition_last_lba": gpt.last_lba,
         "partition_name": gpt.part_name,
         "found_rootfs": True,
-        "rootfs_xz_size": len(rootfs_xz),
+        "rootfs_xz_size": len(rootfs_blob),
+        "rootfs_compression": rootfs_format,
+        "kernel_module_count": sum(1 for e in archive.entries if stat.S_ISREG(e.mode)
+                                   and e.name.startswith("lib/modules/") and _is_kernel_module(e.name)),
         "has_linuxpba": archive.has("sbin/linuxpba"),
         "has_sedtoken": archive.has("sbin/sedtoken"),
         "has_machine_share": archive.has("etc/sedutil/machine-share.bin"),
@@ -827,6 +1207,7 @@ def cmd_personalize(args: argparse.Namespace) -> int:
         script_path=Path(args.script),
         output=Path(args.output),
         force=args.force,
+        slim_rootfs=args.slim_rootfs,
     )
     print(f"Wrote {raw_out}")
     print(f"Wrote {gz_out}")
@@ -944,6 +1325,7 @@ def cmd_make_all(args: argparse.Namespace) -> int:
         script_path=Path(args.script),
         output=image_output,
         force=args.force,
+        slim_rootfs=args.slim_rootfs,
     )
     print(f"Wrote {raw_out}")
     print(f"Wrote {gz_out}")
@@ -992,6 +1374,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sedtoken", required=True, help="Static Linux sedtoken ELF binary to inject")
     p.add_argument("--script", default=str(default_script_path() or ""), help="S99PBA.sh to inject; defaults to the included pba/S99PBA.sh")
     p.add_argument("--output", required=True, help="Output path/base. Produces both .img and .img.gz")
+    p.add_argument("--slim-rootfs", action="store_true",
+                    help="Shrink the PBA root filesystem so it unpacks faster at boot: remove kernel modules "
+                         "for hardware no PBA software uses (webcams/TV, WiFi, Bluetooth, sound, sensors, and "
+                         "graphics when the kernel has a built-in firmware console), keeping anything a remaining "
+                         "module depends on, and compress the rootfs with gzip instead of xz. Every storage, USB, "
+                         "input, filesystem, crypto and network driver is kept. Off by default.")
     p.add_argument("--force", action="store_true", help="Overwrite existing outputs")
     p.set_defaults(func=cmd_personalize)
 
@@ -1014,6 +1402,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True, help="Output directory for shares, images, and report")
     p.add_argument("--name", default="sedutil-token-personalized", help="Output image base name within --out")
     p.add_argument("--usb", help="Write UNLOCK.BIN directly to this USB root (as SEDUTIL\\UNLOCK.BIN) instead of into --out, so the two shares never coexist in the output folder")
+    p.add_argument("--slim-rootfs", action="store_true",
+                    help="Shrink the PBA root filesystem so it unpacks faster at boot: remove kernel modules "
+                         "for hardware no PBA software uses (webcams/TV, WiFi, Bluetooth, sound, sensors, and "
+                         "graphics when the kernel has a built-in firmware console), keeping anything a remaining "
+                         "module depends on, and compress the rootfs with gzip instead of xz. Every storage, USB, "
+                         "input, filesystem, crypto and network driver is kept. Off by default.")
     p.add_argument("--force", action="store_true", help="Overwrite existing outputs")
     add_password_args(p)
     p.set_defaults(func=cmd_make_all)
