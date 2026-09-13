@@ -1054,12 +1054,14 @@ def transform_image(input_path: Path, machine_share_path: Path, sedtoken_path: P
         # --slim-rootfs: the kernel inflates gzip several times faster than it
         # decodes xz, and unpacking the rootfs sits directly on the boot path
         # before the boot script can start. Measured on the pinned base image, the
-        # slimmed cpio is ~7.5 MB as gzip -- about half the stock ~14 MB xz --
-        # so the switch costs neither ESP space nor boot-time read. The file
-        # keeps its rootfs.cpio.xz name because syslinux.cfg refers to it; the
-        # kernel detects the format from the content (boot-tested).
+        # slimmed cpio is ~11.6 MB as gzip, still under the stock ~14 MB xz, so
+        # the switch costs neither ESP space nor boot-time read. Level 6, not 9:
+        # inflate speed is the same, and 9 compresses ~8x slower for a ~1%
+        # smaller file. The file keeps its rootfs.cpio.xz name because
+        # syslinux.cfg refers to it; the kernel detects the format from the
+        # content (boot-tested).
         print("Compressing the new root filesystem (gzip, --slim-rootfs)...", flush=True)
-        new_rootfs = gzip.compress(new_cpio, compresslevel=9, mtime=0)
+        new_rootfs = gzip.compress(new_cpio, compresslevel=6, mtime=0)
         rootfs_format_out = "gzip"
     fs.replace_file(ROOTFS_PATH, new_rootfs)
     esp_free_bytes_zeroed = fs.zero_free_clusters()
