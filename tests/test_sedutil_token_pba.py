@@ -410,6 +410,15 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(report["orig_s99_size"], len(STOCK_S99))
         self.assertEqual(report["orig_s99_sha256"], stp.sha256_bytes(STOCK_S99))
 
+    def test_rootfs_too_big_for_esp_refused(self):
+        # An incompressible sedtoken larger than the whole ~2 MiB synthetic ESP
+        # makes the rebuilt rootfs impossible to fit: the build must fail and
+        # write no output at all.
+        self.sedtoken.write_bytes(b"\x7fELF" + os.urandom(3 * 1024 * 1024))
+        with self.assertRaisesRegex(stp.ToolError, "Not enough free FAT clusters"):
+            self.transform(self.input_img)
+        self.assertEqual(sorted(p.name for p in self.dir.glob("personalized*")), [])
+
     def test_refuses_overwrite_without_force(self):
         self.transform(self.input_img)
         with self.assertRaises(stp.ToolError):
@@ -451,6 +460,24 @@ class Fat16GuardTests(unittest.TestCase):
         img[part_off + 19:part_off + 21] = struct.pack("<H", 4300)
         with self.assertRaises(stp.ToolError):
             stp.Fat16Image(img, part_off)
+
+    def test_replace_file_space_boundary(self):
+        # The new rootfs may use its old clusters plus every free one: exactly
+        # that much fits, one byte more is refused before the FAT is touched.
+        img, part_off = self.base()
+        fs = stp.Fat16Image(img, part_off)
+        old = len(fs.chain(int(fs.find_path(stp.ROOTFS_PATH)["cluster"])))
+        free = sum(1 for c in range(2, fs.num_clusters + 2) if fs.get_next(c) == 0)
+        limit = (old + free) * fs.cluster_size
+
+        too_big = bytearray(img)
+        with self.assertRaises(stp.ToolError):
+            stp.Fat16Image(too_big, part_off).replace_file(stp.ROOTFS_PATH, bytes(limit + 1))
+        self.assertEqual(too_big, img)
+
+        data = os.urandom(limit)
+        fs.replace_file(stp.ROOTFS_PATH, data)
+        self.assertEqual(fs.read_file(stp.ROOTFS_PATH), data)
 
     def test_chain_rejects_bad_cluster(self):
         img, part_off = self.base()
