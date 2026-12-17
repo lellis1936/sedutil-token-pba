@@ -1,144 +1,112 @@
 # sedutil-token-pba
 
-<img width="580" height="434" alt="sedutil-token-pba-boot" src="docs/images/boot-screenshot.png" />
+Unlock a sedutil-protected TCG Opal drive at boot with a USB token. This is useful for headless machines that need to restart without someone at the keyboard.
 
-USB-token unlock for sedutil (TCG Opal) pre-boot authentication.
+<img width="580" alt="sedutil pre-boot screen showing the USB token search" src="docs/images/boot-screenshot.png" />
 
-This is a companion tool for [sedutil](https://github.com/Drive-Trust-Alliance/sedutil), the Drive Trust Alliance's self-encrypting-drive utility. It takes an existing sedutil UEFI PBA image and produces a personalized copy that unlocks the drive automatically when a USB token is plugged in at boot, falling back to the normal keyboard prompt when the token is absent. It is developed and tested against the [Drive Trust Alliance](https://github.com/Drive-Trust-Alliance/sedutil) UEFI64 PBA and the maintained [ChubbyAnt sedutil fork](https://github.com/ChubbyAnt/sedutil) PBA.
+With the token inserted, the personalized pre-boot authentication (PBA) image unlocks the drive automatically. Without a usable token, it prompts for your password. **Press Esc within three seconds of the prompt** to skip the search and type your password, even with the token inserted.
 
-The objective is to facilitate headless operation so that the machine can be booted without manual password entry.
+[Before you start](#before-you-start) · [How it works](#how-it-works) · [Setup and Installation](#setup-and-installation) · [UEFI recovery](#uefi-recovery) · [Command reference](#command-reference)
 
-**This is an unsupported personal project — issues and pull requests may not get a response. Use this tool at your own risk.**
+## Before you start
 
-**You should ALREADY be an experienced sedutil user who is CURRENTLY using a SEDUTIL UEFI64 PBA. You should have a tested, bootable sedutil flash drive as well as a tested, bootable sedutil recovery flash drive.  THESE REQUIREMENTS ARE NOT OPTIONAL, and if you do not meet them, you must not proceed**
+This is an unsupported personal project for experienced sedutil users. Issues and pull requests may go unanswered.
 
-**Also make sure you have a full and current backup of the drive you intend to work on.  A configuration mistake in using this tool can cause you to lose access to your drive.  You have been warned!**
+> [!WARNING]
+> **Store the USB token securely, separate from the computer and any copies of the personalized PBA image.** Anyone with both the token file (`UNLOCK.BIN`) and the personalized PBA image can reconstruct your **drive unlock password**. A copy of each is enough.
+>
+> A configuration mistake can cost you access to your drive. Proceed only if you have all of the following.
+>
+> - A working sedutil UEFI64 PBA on the target drive and a copy of the same base image.
+> - A tested, bootable sedutil USB stick and a separate tested sedutil recovery USB stick.
+> - A current, complete backup of the drive.
+> - The drive unlock password, verified by typing it at boot. Store it securely, separate from the token and computer. If you lose the token and forget the password, this tool cannot recover it.
 
-**You MUST remember the drive unlock password you enter during `make-all` / `create-token`. The USB token is a convenience — it is NOT a substitute for knowing your password. If you lose the token and have forgotten the password, there is NO recovery: the drive is permanently inaccessible. Write the password down and store it in a physically secure location separate from the token and the machine.**
+You'll also need a **FAT or FAT32** USB stick for the token and a separate spare stick for testing the new boot image. The PBA cannot read tokens on NTFS or exFAT. On Windows, the tool checks the filesystem when you supply a drive letter.
 
-## No sedutil code or binaries in this repository
+### Compatible base images
 
-This repository intentionally contains **no sedutil source code, binaries, or PBA disk images**, and neither its releases nor its CI ever distribute them. You bring your own base PBA image (see below); this tool only rewrites your local copy of it. Everything in this repository — the Python personalizer and the small C `sedtoken` helper — is original, MIT-licensed code.
+Use the same UEFI64 image you originally installed. The personalizer preserves the disk and partition identifiers from its input, which helps existing UEFI boot entries keep working. If you can't identify the original image, stop before replacing the installed PBA.
+
+Both of these images have been boot-tested on hardware with USB token unlock. The hashes are for the **decompressed** `.img` files.
+
+| Base image | Source | SHA-256 |
+|---|---|---|
+| `UEFI64.img.gz` | [Drive Trust Alliance](https://github.com/Drive-Trust-Alliance/sedutil) | `2f8f9f0499f7ad796465552e0bc7b3996ac1bacf2b977161de702b211c36654a` |
+| `UEFI64--1.15-5ad84d8.img.gz` | [ChubbyAnt](https://github.com/ChubbyAnt/sedutil) | `bdcd0399a01b063c7132b79de3c3ecf7ec476fd4d40af677db3f221dcda36462` |
+
+Other images are untested. The tool expects a GPT image whose first partition is a FAT16 EFI System Partition containing `\EFI\BOOT\rootfs.cpio.xz`. The root filesystem must include `/sbin/linuxpba`.
 
 ## How it works
 
-The drive password is split into two shares (2-of-2 XOR — see [SECURITY.md](SECURITY.md)):
+The Python personalizer splits your existing drive password into two shares using XOR.
 
-- `machine-share.bin` — embedded in the personalized PBA image at `/etc/sedutil/machine-share.bin`
-- `UNLOCK.BIN` — copied to a USB stick as `\SEDUTIL\UNLOCK.BIN` (the token)
+| Share | Where it goes |
+|---|---|
+| `machine-share.bin` | Inside the personalized PBA at `/etc/sedutil/machine-share.bin` |
+| `UNLOCK.BIN` | On the USB token at `\SEDUTIL\UNLOCK.BIN` |
 
-Neither file alone reveals the password. At boot, the PBA's `S99PBA.sh` scans removable media for the token; if found, `sedtoken` reconstructs the password in memory and pipes it directly to `linuxpba` stdin — no temporary files. If no token turns up after a few scans, it falls back to standard keyboard entry, so a lost token never locks you out of the keyboard path.
+At boot, `S99PBA.sh` scans removable media. When it finds a matching token, the `sedtoken` helper reconstructs the password in memory and pipes it directly to `linuxpba`.
 
-## Base image (bring your own)
+Neither share alone reveals the password. Leaving the token plugged in allows anyone with physical access to boot the computer. See the [security model](SECURITY.md) for details.
 
-The personalizer needs a compatible sedutil UEFI PBA image as input. The following base images have been tested (hardware boot-tested with token unlock):
+## Setup and Installation
 
-| Base image | Source | SHA-256 of decompressed `.img` |
-|---|---|---|
-| `UEFI64.img.gz` | [Drive Trust Alliance](https://github.com/Drive-Trust-Alliance/sedutil) | `2f8f9f0499f7ad796465552e0bc7b3996ac1bacf2b977161de702b211c36654a` |
-| `UEFI64--1.15-5ad84d8.img.gz` | [ChubbyAnt fork](https://github.com/ChubbyAnt/sedutil) | `bdcd0399a01b063c7132b79de3c3ecf7ec476fd4d40af677db3f221dcda36462` |
+Download or clone this repository and run the examples from its root directory. You supply the sedutil base image. This project distributes only its own code and helper binary. It includes no sedutil source, binaries or PBA images.
 
-Other sedutil UEFI PBA images of the same shape (GPT with a FAT16 EFI System Partition containing `\EFI\BOOT\rootfs.cpio.xz` and `/sbin/linuxpba`) should work but are untested; the tool fails closed if the image doesn't match what it expects.
+Use Python **3.12 or later** on Windows or Linux. The personalizer uses only the standard library. The build examples use PowerShell. For installation, boot an external Linux rescue environment.
 
-**IMPORTANT.  You should use the same 64-bit UEFI PBA image that you currently have loaded to the boot drive.  This will avoid any risk of having to update UEFI NVRAM entries once you have loaded the new PBA image to the drive.**
+### 1. Get the Linux helper
 
-## Host OS model
+Download `sedtoken-linux-x86_64` and its `.sha256` file from the [latest release](https://github.com/lellis1936/sedutil-token-pba/releases/latest). The PBA runs Linux even when the installed operating system is Windows.
 
-- **Windows**: recommended for share generation and PBA personalization.
-- **GitHub Actions or Linux**: builds the Linux `/sbin/sedtoken` ELF binary from `src/sedtoken.c`.
-- **sedutil rescue Linux / external boot**: recommended for `sedutil-cli --loadpbaimage` and Shadow MBR maintenance. Do not do Shadow MBR operations from live Windows booted from the same protected drive.
+Save both files in a `bin` folder under the repository root. Compare the SHA-256 values below, ignoring letter case and the filename. Stop if they differ.
 
-## Requirements
-
-Python **3.12+**. No third-party packages — standard library only. The script runs on Windows or Linux; CI tests both (see the `tests` workflow).
-
-The multi-line command examples below use PowerShell backtick (`` ` ``) line continuation, so run them in PowerShell (5.1+, built into Windows 10/11) — not cmd.exe or bash. To use another shell, join each command onto a single line.
-
-## Included commands
-
-```text
-create-token        Generate machine-share.bin and UNLOCK.BIN locally
-verify-shares       Verify the two share files match without printing the password
-personalize         Inject sedtoken, S99PBA.sh, and machine-share.bin into a PBA image
-verify              Inspect/verify a generated PBA image
-install-token-usb   Copy UNLOCK.BIN to USB:\SEDUTIL\UNLOCK.BIN
-make-all            Create shares and personalize a PBA in one command
+```powershell
+(Get-FileHash .\bin\sedtoken-linux-x86_64 -Algorithm SHA256).Hash
+Get-Content .\bin\sedtoken-linux-x86_64.sha256
 ```
 
-## Typical workflow
+<details>
+<summary>Build the helper yourself on Linux</summary>
 
-### 1. Get sedtoken
-
-The PBA runs Linux, so `sedtoken` must be a Linux ELF binary. Download `sedtoken-linux-x86_64` and its `.sha256` from this repository's [Releases](../../releases) page — it is built from `src/sedtoken.c` by CI on every release tag. Verify the hash, then place it at:
-
-```text
-bin/sedtoken-linux-x86_64
-```
-
-Alternatively, build it yourself on any Linux machine:
+The release workflow uses `musl-gcc` from `musl-tools` for a small static binary. You can also use `gcc` with static libraries installed.
 
 ```sh
-gcc -static -Os -s -Wall -Wextra -o sedtoken-linux-x86_64 src/sedtoken.c
-sha256sum sedtoken-linux-x86_64
+mkdir -p bin
+musl-gcc -static -Os -s -Wall -Wextra -o bin/sedtoken-linux-x86_64 src/sedtoken.c
+sha256sum bin/sedtoken-linux-x86_64
 ```
 
-For a much smaller static binary (musl libc instead of glibc; this is what CI builds for Releases), install `musl-tools` and use `musl-gcc` instead:
+</details>
 
-```sh
-musl-gcc -static -Os -s -Wall -Wextra -o sedtoken-linux-x86_64 src/sedtoken.c
-sha256sum sedtoken-linux-x86_64
-```
+### 2. Build the image and write the token
 
-### 2. All-in-one local build
-
-This creates both shares and a personalized PBA image. It accepts either `.img` or `.img.gz` input and produces both `.img` and `.img.gz` output. It prompts for the drive password.
+Replace `X:\` with the token stick's drive letter and use your own base image filename. The input can be `.img` or `.img.gz`. Choose a dedicated output folder outside cloud sync and automatic backups.
 
 ```powershell
 python sedutil_token_pba.py make-all `
   --input UEFI64--1.15-5ad84d8.img.gz `
   --sedtoken .\bin\sedtoken-linux-x86_64 `
-  --out C:\SedutilTokenBuild
+  --out C:\SedutilTokenBuild `
+  --usb X:\
 ```
 
-This injects the included boot script (`pba\S99PBA.sh`) automatically; there's no need to pass `--script` unless you're using a customized one.
+Enter your **existing** unlock password when prompted. The share format supports 1–256 printable ASCII characters. This command does not change the drive password.
 
-Optionally add `--usb X:\` (your token stick's drive letter) to write `UNLOCK.BIN` directly to the stick as `X:\SEDUTIL\UNLOCK.BIN` instead of into `--out`. This is recommended: the two shares then never coexist in the output folder, and step 3 below is already done. **The stick must be formatted FAT or FAT32, not NTFS or exFAT** — the tool checks this and refuses otherwise, since an NTFS/exFAT stick looks completely normal from Windows but the PBA's Linux environment can't mount it at boot.
+With `--usb`, the tool writes `X:\SEDUTIL\UNLOCK.BIN` directly to the token. The output folder contains the machine share, both versions of the personalized image (`.img` and `.img.gz`) and a verification report.
 
-Optionally add `--slim-rootfs` (also accepted by `personalize`) to make the PBA boot faster. It removes kernel modules for hardware no PBA software uses — webcams/TV/video capture, WiFi, Bluetooth, sound, sensors, and graphics when the kernel draws its console with a built-in firmware framebuffer — keeping anything a remaining module depends on, and compresses the PBA's root filesystem with gzip instead of xz. Every storage, USB, input, filesystem, crypto and network driver is kept, and a category is kept whenever the image contains software that would use it. On the ChubbyAnt `UEFI64--1.15-5ad84d8` image it removes 785 of 1,739 modules and cut the kernel's startup from about 2.35 s to 1.39 s on real hardware. It also writes `sedutil-token-personalized.img.slim-removed.txt`, listing every removed module by category and explaining anything kept. As with any change to the PBA, boot-test the result before relying on it.
+**Optional faster startup.** Add `--slim-rootfs` to `make-all` or `personalize` to remove unused kernel modules and use gzip compression. On the tested ChubbyAnt image, kernel startup fell from 2.35 to 1.39 seconds. Review the `.slim-removed.txt` report and boot-test on your hardware. See the [implementation notes](docs/IMPLEMENTATION-NOTES.md) for details.
 
-Outputs:
+### 3. Copy the token if you omitted `--usb`
 
-```text
-C:\SedutilTokenBuild\machine-share.bin
-C:\SedutilTokenBuild\UNLOCK.BIN
-C:\SedutilTokenBuild\sedutil-token-personalized.img
-C:\SedutilTokenBuild\sedutil-token-personalized.img.gz
-C:\SedutilTokenBuild\sedutil-token-personalized.img.verify.txt
-```
-
-**The files in this folder are sensitive.  Together (or even UNLOCK.BIN plus the image, which embeds the machine share) they reconstruct your sedutil password.  Keep the folder out of backups and cloud sync, and delete it after deployment — see step 6.**
-
-### 3. Copy the USB token file
-
-Skip this step if you used `--usb` in step 2.
-
-**The stick must be formatted FAT or FAT32, not NTFS or exFAT.** Windows will happily read/write `UNLOCK.BIN` on any filesystem, but the PBA's Linux environment only ever mounts token sticks as FAT — an NTFS/exFAT stick looks completely correct here and is silently invisible at boot. `install-token-usb` checks this and refuses otherwise.
-
-Manual copy is fine:
-
-```text
-C:\SedutilTokenBuild\UNLOCK.BIN -> X:\SEDUTIL\UNLOCK.BIN
-```
-
-Or use:
+**Skip this step if you used the command above.** Without `--usb`, the output folder contains both shares. Protect it like your password until cleanup.
 
 ```powershell
 python sedutil_token_pba.py install-token-usb `
   --unlock-bin C:\SedutilTokenBuild\UNLOCK.BIN `
   --usb X:\
 ```
-
-**Replace `X:\` with your USB stick's drive letter.**
 
 ### 4. Verify the image
 
@@ -148,88 +116,55 @@ python sedutil_token_pba.py verify `
   --machine-share C:\SedutilTokenBuild\machine-share.bin
 ```
 
+If verification fails, stop before installing the image.
+
 ### 5. Test and install
 
-For a USB boot test, write the `.img.gz` to a spare USB stick with Balena Etcher or Rufus (I have had better luck with the latter) and boot it with the token stick also inserted.  **Make sure the resulting USB boots before proceeding with remaining steps.**
+Write the personalized image to the **spare boot stick** using Rufus or balenaEtcher. Keep the token on its own stick. Before replacing the installed PBA, boot the spare stick and verify both automatic unlock with the token inserted and keyboard unlock without it.
 
-To install into the drive's MBR shadow area, use the `sedutil-cli --loadPBAimage` command.
+Have a UEFI rescue USB with `efibootmgr` available in case you need to repair a boot entry. [SystemRescue](https://www.system-rescue.org/) is one option.
 
-**BEFORE DOING SO, VERIFY THAT YOUR UEFI image source file is the one your boot drive is using. IF YOU CAN'T DO THAT, YOU SHOULD NOT CONTINUE SINCE YOU MIGHT LOSE THE ABILITY TO BOOT YOUR SYSTEM.**
+Boot an external sedutil rescue Linux environment. Do not write the shadow MBR from Windows running on the protected drive. Make the **uncompressed** `sedutil-token-personalized.img` accessible from the rescue environment.
 
-**It is also strongly recommended to have a bootable rescue tool with efibootmgr installed (the SEDUTIL Rescue environment does NOT include it).  A "System Rescue USB" (https://www.system-rescue.org/) can be used for this purpose**
-
-```text
-sedutil-cli --loadPBAimage <password> sedutil-token-personalized.img \\.\PhysicalDrive0
-```
-
-**THIS ASSUMES YOUR OPAL BOOT DRIVE IS PHYSICALDRIVE0**
-
-Passing the password on the command line leaves it in your shell history and process list — clear it afterward.
-
-#### UEFI Entry Update
-
-You should not have to update your UEFI configuration after loading the image if your existing encrypted drive boots successfully.  Some older BIOS firmware may occasionally "lose" a UEFI entry.  So if your drive does not boot, a missing UEFI entry may be the problem.
-
-Check your BIOS UEFI boot configuration.  Some BIOS firmware allows you to create UEFI boot entries there.  If not, shut down your system, restart it and boot your rescue USB with efibootmgr.  Enter the following command:
+Identify the target drive by model and serial number. The following [sedutil command](https://github.com/Drive-Trust-Alliance/sedutil/blob/master/docs/sedutil-cli.8) is a template. Replace both placeholders before running it. Use the whole drive device (for example, `/dev/sda`) and the sedutil build compatible with your existing PBA.
 
 ```text
-efibootmgr
+sedutil-cli --loadPBAimage <Admin1-password> sedutil-token-personalized.img <verified-drive>
 ```
 
-If you don't see an entry for the SEDUTIL PBA, the following command can be used to add it:
+The password can appear in shell history and process listings. Use a trusted console and avoid recording the command.
 
-```text
-efibootmgr --create --disk /dev/sda --part 1 --label "SEDUTIL PBA" --loader '\EFI\BOOT\BOOTX64.EFI'
-```
-
-**Verify `/dev/sda` is actually your boot drive before running this** — check with `lsblk` or `fdisk -l` if unsure.
-
-This should create the UEFI entry you need to boot the drive.  Boot your system with the boot menu option (how you do this varies).  Make sure the new entry you just created exists.
+Remove the rescue and test sticks. Verify the installed PBA boots and unlocks the drive with and without the token before cleanup.
 
 ### 6. Clean up
 
-Once the token is installed and the deployed PBA is boot-tested, **delete the entire output folder** (e.g. `C:\SedutilTokenBuild`). It is scaffolding, not storage: everything in it either holds one of the shares or embeds one, and the folder as a whole is password-equivalent. The canonical homes of the shares are the drive's Shadow MBR (machine share, inside the loaded PBA) and the token stick (`UNLOCK.BIN`) — physically separate, as designed. If you ever need to rebuild, rerun `make-all` with the password.
+Delete the dedicated build folder and any temporary image copies, including the copy on the spare test stick. Keep your recovery media and securely stored password. To rebuild later, run `make-all` again with the password and deploy the new image and token together.
 
-## What the personalizer changes
+## UEFI recovery
 
-Inside the PBA rootfs it injects/replaces:
+If the drive no longer boots, check the firmware boot menu for the sedutil PBA entry. If it is missing, you may be able to recreate it in firmware setup.
 
-```text
-/sbin/sedtoken
-/etc/init.d/S99PBA.sh
-/etc/sedutil/machine-share.bin
+Alternatively, boot the rescue USB in UEFI mode. Run `efibootmgr` to list entries and `lsblk` to identify the drive. Only recreate a missing entry after confirming the device, partition and loader path. This example assumes the PBA is on **partition 1 of `/dev/sda`**.
+
+```sh
+efibootmgr --create --disk /dev/sda --part 1 --label "SEDUTIL PBA" --loader '\EFI\BOOT\BOOTX64.EFI'
 ```
 
-It preserves the original GPT disk GUID and EFI partition GUID because it modifies a copy of the existing image and replaces only `\EFI\BOOT\rootfs.cpio.xz` inside the existing FAT ESP. Preserved GUIDs matter when a UEFI NVRAM boot entry points at the PBA partition.
+Run `efibootmgr` again to confirm the entry, then select it from the firmware boot menu.
 
-After writing the new rootfs it zeroes every free cluster in the ESP. A smaller rootfs releases clusters that would otherwise keep their old bytes; zeroing them means nothing from the base image's previous rootfs — or from an earlier personalized build, if you personalize an already-personalized image — is left behind in unused space.
+## Command reference
 
-## Implementation notes
+| Command | Purpose |
+|---|---|
+| `make-all` | Create the shares and personalized image in one step |
+| `create-token` | Generate the two shares separately from the image build |
+| `verify-shares` | Check that the two shares match without displaying the password |
+| `personalize` | Add the machine share, helper and boot script to a base image |
+| `verify` | Check a personalized image and optionally compare its machine share |
+| `install-token-usb` | Copy an existing `UNLOCK.BIN` to the token stick |
 
-This tool does not create a brand-new FAT image from scratch. It uses the existing PBA image as a template and does a narrow, fail-closed replacement of `\EFI\BOOT\rootfs.cpio.xz` inside the FAT16 EFI partition. That is intentional because it preserves the working layout and GUIDs. See [docs/IMPLEMENTATION-NOTES.md](docs/IMPLEMENTATION-NOTES.md) for details.
+Run `python sedutil_token_pba.py <command> --help` for options.
 
-Limitations:
+## License and acknowledgments
 
-- Supports compatible sedutil UEFI PBA images (tested with Drive Trust Alliance and ChubbyAnt fork PBAs).
-- Expects a GPT image with the first partition as a FAT16 EFI System Partition (FAT12-sized volumes are rejected).
-- Expects `\EFI\BOOT\rootfs.cpio.xz` and `/sbin/linuxpba`. The file may hold xz or gzip data: `--slim-rootfs` writes gzip under the same name, and both the kernel and this tool detect the format by content.
-- v1 share format supports printable ASCII passwords from 1 to 256 bytes.
-
-## Security model
-
-- `machine-share.bin` alone does not reveal the password.
-- `UNLOCK.BIN` alone does not reveal the password.
-- Both together reconstruct the password record — treat the USB token like a physical key.
-- `sedtoken` pipes the reconstructed password directly to `linuxpba` and wipes its buffers; no password ever touches a file.
-- The Python share-generation step necessarily has the password in Python process memory while creating the two shares.
-
-See [SECURITY.md](SECURITY.md) for the full model and known limitations.
-
-## License
-
-[MIT](LICENSE).
-
-## Acknowledgments
-
-- The [Drive Trust Alliance](https://github.com/Drive-Trust-Alliance/sedutil) for sedutil and the original PBA.
-- [ChubbyAnt](https://github.com/ChubbyAnt/sedutil) for the maintained sedutil fork whose PBA images this tool targets.
+[MIT](LICENSE). Thanks to the [Drive Trust Alliance](https://github.com/Drive-Trust-Alliance/sedutil) and [ChubbyAnt](https://github.com/ChubbyAnt/sedutil) for the sedutil tools and PBA images used for testing.
